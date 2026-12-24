@@ -18,7 +18,7 @@ Vortujo ne estas oficiala programo de Reta Vortaro.
 
 ## Uzado
 
-Necesas 64-bita Linukso (x86_64). Elŝutu aŭ kunmetu la dosieron `Vortujo-x86_64.AppImage`, igu ĝin plenumebla kaj lanĉu ĝin:
+Necesas 64-bita Linukso (x86_64). [Elŝutu la plej novan version](https://github.com/warut92/vortujo/releases/latest/download/Vortujo-x86_64.AppImage) aŭ [kunmetu ĝin mem](#kunmetado). Poste igu la dosieron `Vortujo-x86_64.AppImage` plenumebla kaj lanĉu ĝin:
 
 ```sh
 chmod +x Vortujo-x86_64.AppImage

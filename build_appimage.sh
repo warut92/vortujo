@@ -36,6 +36,12 @@ get_qt() {
         PyQt5==5.15.11 PyQt5-Qt5==5.15.19 PyQt5-sip==12.20.2
     mv "$BUILD/qt.part" "$BUILD/qt"
 }
+get_lxml() {   # for app/update.py
+    [ -d "$BUILD/lxml" ] && return
+    python3 -m pip install -q --no-deps --only-binary=:all: --python-version 3.11 \
+        --platform manylinux2014_x86_64 --target "$BUILD/lxml.part" lxml==5.4.0
+    mv "$BUILD/lxml.part" "$BUILD/lxml"
+}
 extract() {    # appimage dir
     [ -d "$2" ] && return
     chmod +x "$1"
@@ -54,13 +60,14 @@ get $GH/AppImage/type2-runtime/releases/download/continuous/runtime-x86_64 \
     "$BUILD/tools/runtime" & pids+=($!)
 get_python & pids+=($!)
 get_qt & pids+=($!)
+get_lxml & pids+=($!)
 for p in "${pids[@]}"; do wait "$p"; done
 extract "$BUILD/tools/python.AppImage" "$BUILD/tools/pyroot"
 extract "$BUILD/tools/appimagetool-x86_64.AppImage" "$BUILD/tools/aitool"
 
 if [ ! -s "$BUILD/revo.db" ]; then
     cp -r "$BUILD/grundo/voko-grundo/dtd" "$BUILD/src/revo-fonto/"
-    python3 -I build_db.py "$BUILD/src/revo-fonto" "$BUILD/grundo/voko-grundo" "$BUILD/revo.db.part"
+    python3 -I -B app/build_db.py "$BUILD/src/revo-fonto" "$BUILD/grundo/voko-grundo" "$BUILD/revo.db.part"
     mv "$BUILD/revo.db.part" "$BUILD/revo.db"
 fi
 
@@ -90,13 +97,20 @@ done
 mkdir "$SP/Qt5/plugins/platforms"
 cp "$Q"/Qt5/plugins/platforms/libq{xcb,offscreen,wayland-generic}.so "$SP/Qt5/plugins/platforms/"
 
+mkdir "$PY/site-packages/lxml"
+cp "$BUILD"/lxml/lxml/{__init__.py,etree.*.so,_elementpath.*.so} "$PY/site-packages/lxml/"
+
 # X11 helper libraries that a minimal desktop may lack
 for l in icccm image keysyms randr render render-util shape shm sync util xfixes xinerama xkb; do
     cp -L /usr/lib/x86_64-linux-gnu/libxcb-$l.so.? "$A/usr/compat/"
 done
 cp -L /usr/lib/x86_64-linux-gnu/libxkbcommon{,-x11}.so.0 "$A/usr/compat/"
 
-cp app/*.py app/vortaro.png "$BUILD/revo.db" "$A/usr/app/"
+cp -r app/*.py app/vortaro.png app/smb "$BUILD/revo.db" "$A/usr/app/"
+rm -rf "$A/usr/app/__pycache__"
+mkdir -p "$A/usr/app/grundo/cfg"
+cp "$BUILD"/grundo/voko-grundo/cfg/{fakoj,stiloj,lingvoj}.xml "$A/usr/app/grundo/cfg/"
+cp -r "$BUILD/grundo/voko-grundo/dtd" "$A/usr/app/grundo/dtd"
 cp app/vortaro.png "$A/vortujo.png"
 ln -s vortujo.png "$A/.DirIcon"
 cat > "$A/vortujo.desktop" <<'END'

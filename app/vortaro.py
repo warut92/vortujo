@@ -3,23 +3,34 @@
 import json
 import os
 import re
+import shutil
+import signal
 import sqlite3
+import subprocess
 import sys
 import zlib
+from functools import lru_cache
+from html import escape
 
-from PyQt5.QtCore import QAbstractListModel, QModelIndex, QSettings, Qt, QTimer, QTranslator, QUrl
-from PyQt5.QtGui import QColor, QDesktopServices, QFont, QIcon, QKeySequence, QPalette
+from PyQt5.QtCore import (QAbstractListModel, QEvent, QModelIndex, QObject, QPointF, QProcess,
+                          QSettings, Qt, QTimer, QTranslator, QUrl, pyqtSignal)
+from PyQt5.QtGui import (QColor, QCursor, QDesktopServices, QFont, QFontDatabase, QFontMetrics, QIcon,
+                         QImage, QKeySequence, QPainter, QPalette, QTextDocument)
 from PyQt5.QtWidgets import (QAction, QApplication, QCheckBox, QComboBox, QDialog,
                              QDialogButtonBox, QFontComboBox, QFormLayout, QLabel, QLineEdit,
-                             QListView, QListWidget, QListWidgetItem, QMainWindow, QMessageBox,
-                             QSpinBox, QSplitter, QTextBrowser, QToolBar, QVBoxLayout, QWidget)
+                             QListView, QListWidget, QListWidgetItem, QMainWindow, QMenu, QMessageBox,
+                             QProgressBar, QPushButton, QSpinBox, QSplitter, QTextBrowser, QToolBar, QToolTip,
+                             QVBoxLayout, QWidget)
 
 # python -I leaves the script's own folder out of sys.path
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from textkey import ALPHABET, eo_order, fold, from_x, thai_order, to_x, x_pair  # noqa: E402
+from lemma import lemma  # noqa: E402
+from textkey import ALPHABET, FORMAT, eo_order, fold, from_x, thai_order, to_x, x_pair  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 LIMIT = 300
+TRD = {True: "#8fd6a0", False: "#1c6b35"}  # translations
+MUTE = {True: "#9aa0a6", False: "#6b7075"}  # secondary text; dark or not
 # Qt ships no Esperanto translation; these are the texts its own menus and dialogs show.
 QT_EO = {"Undo": "Malfari", "Redo": "Refari", "Cut": "Eltondi", "Copy": "Kopii",
          "Paste": "Alglui", "Delete": "Forigi", "Select All": "Elekti ĉion",
@@ -44,7 +55,9 @@ class Dictionary:
         self.db = sqlite3.connect("file:%s?mode=ro&immutable=1" % QUrl.toPercentEncoding(
             path, b"/").data().decode(), uri=True)
         self.langs = {c: (n, k) for c, n, k in self.db.execute("SELECT code,name,n FROM lang")}
-        self.date = self.db.execute("SELECT v FROM meta WHERE k='date'").fetchone()[0]
+        meta = dict(self.db.execute("SELECT k,v FROM meta"))
+        self.date, self.commit = meta["date"], meta.get("commit", "")
+        self.format = meta.get("format")
 
     def lang_name(self, code):
         return self.langs.get(code, (code, 0))[0]
@@ -104,6 +117,21 @@ class Dictionary:
             rows.sort(key=lambda r: thai_order(r[0]))
         return rows
 
+    @lru_cache(maxsize=20000)
+    def headword(self, word):
+        """(file, anchor) of an Esperanto headword in exactly this spelling, or None."""
+        rows = self.db.execute(
+            "SELECT w.word,e.file,e.anchor FROM word w JOIN entry e ON e.id=w.entry "
+            "WHERE w.lng='eo' AND w.key=? ORDER BY e.id", (fold(word),))
+        # as in words(): not the phrases inside examples
+        return next((r[1:] for r in rows if r[0].lower() == word and "#" not in r[2]
+                     and r[2].count(".") < 3), None)
+
+    @lru_cache(maxsize=5000)
+    def explain(self, word):
+        """Headwords for a word as it stands in a text; the parts, if it is a compound."""
+        return lemma(word, self.headword)
+
     def article(self, file):
         r = self.db.execute("SELECT title,html,trans FROM art WHERE file=?", (file,)).fetchone()
         if r:
@@ -127,8 +155,8 @@ def render(dic, html, trans, langs, show_all, dark):
             return " · ".join(items) + "<br>"
         return '<div class="trs">%s</div>' % "<br>".join(items)
 
-    col = dict(link="#7cc4ff", mute="#9aa0a6", trd="#8fd6a0", head="#8fd6a0", ekz="#c8ccd0") \
-        if dark else dict(link="#0b61a4", mute="#6b7075", trd="#1c6b35", head="#14632d",
+    col = dict(link="#7cc4ff", mute=MUTE[dark], trd=TRD[dark], head="#8fd6a0", ekz="#c8ccd0") \
+        if dark else dict(link="#0b61a4", mute=MUTE[dark], trd=TRD[dark], head="#14632d",
                           ekz="#3d4247")
     css = """h1{font-size:xx-large;color:%(head)s;margin-bottom:4px}
         h2{font-size:x-large;color:%(head)s;margin-top:18px;margin-bottom:4px}
@@ -136,10 +164,111 @@ def render(dic, html, trans, langs, show_all, dark):
         .snc{margin-top:8px;margin-left:12px} .subsnc{margin-top:4px;margin-left:16px}
         .ekz{margin-left:22px;margin-top:3px;color:%(ekz)s} .rim{margin-top:6px;margin-left:12px}
         .ref{margin-top:3px;margin-left:12px} .lbl,.uzo,.klr,.fnt,.lng{color:%(mute)s}
-        .fnt{font-size:small} .trs{margin-top:6px;margin-bottom:6px;margin-left:12px}
+        .fnt{font-size:small;font-weight:normal} .trs{margin-top:6px;margin-bottom:6px;margin-left:12px}
         .tre{margin-left:14px} .trd{color:%(trd)s;font-weight:600}""" % col
     body = re.sub(r"<!--T(\d+)([es]?)-->", fill, html)
     return "<style>%s</style>%s" % (css, body)
+
+
+class ArticleView(QTextBrowser):
+    """Shows an article with its small images: subjects (vinjetoj) and sources (a book).
+
+    A click on an Esperanto word of the text asks for its meaning."""
+    wordClicked = pyqtSignal(str)
+    known = staticmethod(lambda word: False)
+    pressed = None
+
+    def is_dark(self):
+        return self.palette().color(QPalette.Base).lightness() < 128
+
+    def scrolled(self, pos):
+        return QPointF(pos) + QPointF(self.horizontalScrollBar().value(),
+                                      self.verticalScrollBar().value())
+
+    def word_at(self, pos):
+        """The word under the mouse; "" on links, images, headings and translations."""
+        doc, at = self.document(), self.scrolled(pos)
+        i = doc.documentLayout().hitTest(at, Qt.ExactHit)
+        if i < 0 or self.anchorAt(pos) or doc.findBlock(i).blockFormat().headingLevel():
+            return ""
+        form = doc.documentLayout().formatAt(at).toCharFormat()
+        if form.foreground().color() == QColor(TRD[self.is_dark()]):
+            return ""
+
+        def inside(k):
+            c = doc.characterAt(k)
+            return c.isalpha() or c == "-" and doc.characterAt(k - 1).isalpha() \
+                and doc.characterAt(k + 1).isalpha()
+
+        if not inside(i):
+            return ""
+        start = end = i
+        while start and inside(start - 1):
+            start -= 1
+        while inside(end):
+            end += 1
+        word = "".join(map(doc.characterAt, range(start, end)))
+        if doc.characterAt(end) in ("'", "’"):
+            word += "'"  # poetic hund' for hundo
+        if "-" in word and not self.known(word):
+            # neither part of a hyphenated word may get lost: take the one under the mouse
+            left = word.rfind("-", 0, i - start) + 1
+            right = word.find("-", i - start)
+            word = word[left:right if right >= 0 else None]
+        return word
+
+    def mousePressEvent(self, e):
+        self.pressed = e.pos() if e.button() == Qt.LeftButton and not e.modifiers() else None
+        super().mousePressEvent(e)
+
+    def mouseReleaseEvent(self, e):
+        start, self.pressed = self.pressed, None
+        word = ""
+        if start is not None and e.button() == Qt.LeftButton and (
+                e.pos() - start).manhattanLength() < QApplication.startDragDistance():
+            word = self.word_at(e.pos())
+        super().mouseReleaseEvent(e)
+        if word and not self.textCursor().hasSelection():
+            self.wordClicked.emit(word)
+
+    def mouseMoveEvent(self, e):
+        super().mouseMoveEvent(e)
+        if not e.buttons() and not self.anchorAt(e.pos()):
+            word = self.word_at(e.pos())
+            self.viewport().setCursor(Qt.PointingHandCursor if word and self.known(word)
+                                      else Qt.IBeamCursor)
+
+    def loadResource(self, kind, url):
+        if kind != QTextDocument.ImageResource or url.scheme() != "smb":
+            return super().loadResource(kind, url)
+        name = os.path.basename(url.path())
+        img = QImage(os.path.join(HERE, "smb", name + ".png")).convertToFormat(
+            QImage.Format_ARGB32)
+        dark = self.is_dark()
+        if name == "fnt":
+            p = QPainter(img)
+            p.setCompositionMode(QPainter.CompositionMode_SourceIn)
+            p.fillRect(img.rect(), QColor(MUTE[dark]))
+            p.end()
+        elif dark:
+            img.invertPixels()  # the vignettes are black
+        ratio = self.devicePixelRatioF()
+        line = QFontMetrics(self.document().defaultFont()).height()
+        img = img.scaledToHeight(round(line * (0.8 if name == "fnt" else 1.25) * ratio),
+                                 Qt.SmoothTransformation)
+        img.setDevicePixelRatio(ratio)
+        return img
+
+    def viewportEvent(self, e):
+        if e.type() != QEvent.ToolTip:
+            return super().viewportEvent(e)
+        # Qt's own search takes the character beside the mouse, not the one under it
+        tip = self.document().documentLayout().formatAt(self.scrolled(e.pos())).toCharFormat().toolTip()
+        if tip:
+            QToolTip.showText(e.globalPos(), "<p>%s</p>" % escape(tip), self)
+        else:
+            QToolTip.hideText()
+        return True
 
 
 class Rows(QAbstractListModel):
@@ -197,6 +326,97 @@ class Theme:
                 self.app.setPalette(p, cls)
 
 
+DATA = os.path.join(os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share"),
+                    "vortujo")
+
+
+def open_dictionary():
+    """The updated database of the user, unless the one of the program is newer."""
+    if os.environ.get("VORTARO_DB"):
+        return Dictionary(os.environ["VORTARO_DB"])
+    try:
+        own = Dictionary(os.path.join(DATA, "revo.db"))
+        if own.format != FORMAT:
+            own = None
+    except (sqlite3.Error, KeyError):         # absent or damaged
+        own = None
+    try:
+        bundled = Dictionary(os.path.join(HERE, "revo.db"))
+    except sqlite3.Error:
+        if own:
+            return own
+        raise
+    return own if own and own.date >= bundled.date else bundled
+
+
+class Updater(QObject):
+    """Runs update.py; the window owns it, so the settings may be closed meanwhile."""
+    changed = pyqtSignal()
+    updated = pyqtSignal()
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.text, self.part = "", (0, 0)     # (0, 0): length unknown
+        self.proc = QProcess(self)
+        self.proc.setProcessChannelMode(QProcess.SeparateChannels)
+        self.proc.setStandardErrorFile(QProcess.nullDevice())
+        self.proc.readyReadStandardOutput.connect(self.read)
+        self.proc.finished.connect(self.finished)
+        self.proc.errorOccurred.connect(self.failed)
+        self.result = None
+
+    def running(self):
+        return self.proc.state() != QProcess.NotRunning
+
+    def show(self, text, part=(0, 0)):
+        self.text, self.part = text, part
+        self.changed.emit()
+
+    def start(self, dic):
+        n = dic.db.execute("SELECT count(*) FROM art").fetchone()[0]
+        self.result = None
+        self.proc.start(sys.executable, ["-I", "-B", os.path.join(HERE, "update.py"),
+                                         dic.commit, str(n), DATA])
+        self.show("Serĉas novajn datumojn…")
+
+    def read(self):
+        while self.proc.canReadLine():
+            word, _, rest = self.proc.readLine().data().decode().strip().partition(" ")
+            if word == "load":
+                self.show("Elŝutas: %s MB" % rest)
+            elif word == "build":
+                n, total = map(int, rest.split())
+                self.show("Kreas la vortaron…", (n, total))
+            elif word in ("same", "done", "error"):
+                self.result = word, rest
+
+    def failed(self, error):
+        if error == QProcess.FailedToStart:
+            self.show("Eraro: la ĝisdatigo ne lanĉiĝis")
+
+    def finished(self):
+        self.read()
+        word, rest = self.result or ("error", "la ĝisdatigo ĉesis neatendite")
+        if word == "done":
+            self.show("La datumoj estas ĝisdatigitaj.")
+            self.updated.emit()
+        else:
+            self.show("La datumoj jam estas la plej novaj." if word == "same" else "Eraro: " + rest)
+
+    def stop(self):
+        if not self.running():
+            return
+        pid = self.proc.processId()
+        try:
+            os.killpg(pid, signal.SIGKILL)    # with its helpers
+        except OSError:
+            self.proc.kill()                  # it has not made its own group yet
+        self.proc.waitForFinished(3000)
+        shutil.rmtree(os.path.join(DATA, "tmp"), ignore_errors=True)
+        if self.result is None:
+            self.show("Nuligita.")
+
+
 class SettingsDialog(QDialog):
     """Changes apply at once, so the effect is visible behind the dialog."""
 
@@ -208,15 +428,42 @@ class SettingsDialog(QDialog):
             self.theme.addItem(name, code)
         self.theme.setCurrentIndex(max(0, self.theme.findData(win.theme_name)))
         self.family = QFontComboBox()
-        self.family.setCurrentFont(QFont(win.family))
+        self.family.setCurrentFont(QFont(win.family) if win.family else QApplication.font())
+        self.family.setEnabled(bool(win.family))
+        self.system = QCheckBox("Laŭ la sistemo")
+        self.system.setChecked(not win.family)
         self.size = QSpinBox()
         self.size.setRange(*win.SIZES)
         self.size.setSuffix(" pt")
         self.size.setValue(win.size)
         form = QFormLayout()
         form.addRow("Etoso:", self.theme)
-        form.addRow("Tiparo:", self.family)
+        form.addRow("Tiparo:", self.system)
+        form.addRow("", self.family)
         form.addRow("Grando:", self.size)
+        self.all = QCheckBox("Ĉiuj tradukoj")
+        self.all.setChecked(win.all)
+        self.all.toggled.connect(win.set_all)
+        langs = QPushButton("Lingvoj…")
+        langs.setAutoDefault(False)
+        langs.clicked.connect(lambda: win.pick_languages())
+        form.addRow("Tradukoj:", self.all)
+        form.addRow("", langs)
+        self.win, self.updater = win, win.updater
+        self.date = QLabel()
+        self.renew = QPushButton()
+        self.renew.setAutoDefault(False)
+        self.renew.setToolTip("Elŝutas proksimume 40 MB el github.com/revuloj")
+        self.renew.clicked.connect(lambda: self.updater.stop() if self.updater.running()
+                                    else self.updater.start(win.dic))
+        self.bar, self.state = QProgressBar(), QLabel()
+        self.state.setWordWrap(True)
+        form.addRow("Datumoj:", self.date)
+        form.addRow("", self.renew)
+        form.addRow("", self.bar)
+        form.addRow("", self.state)
+        self.updater.changed.connect(self.show_update)
+        self.show_update()
         bb = QDialogButtonBox()
         reset = bb.addButton("Defaŭltaj", QDialogButtonBox.ResetRole)
         bb.addButton("Fermi", QDialogButtonBox.RejectRole)
@@ -225,10 +472,30 @@ class SettingsDialog(QDialog):
         lay.addLayout(form)
         lay.addWidget(bb)
         self.theme.currentIndexChanged.connect(lambda: win.set_theme(self.theme.currentData()))
-        self.family.currentFontChanged.connect(lambda f: win.set_font(f.family(), self.size.value()))
-        self.size.valueChanged.connect(lambda n: win.set_font(self.family.currentFont().family(), n))
-        reset.clicked.connect(lambda: (self.theme.setCurrentIndex(0), self.size.setValue(12),
-                                       self.family.setCurrentFont(QApplication.font())))
+        self.system.toggled.connect(self.system_toggled)
+        for signal in (self.system.toggled, self.family.currentFontChanged, self.size.valueChanged):
+            signal.connect(lambda: win.set_font(self.chosen_family(), self.size.value()))
+        reset.clicked.connect(lambda: (self.theme.setCurrentIndex(0), self.size.setValue(win.SIZE),
+                                       self.all.setChecked(False),
+                                       self.system.setChecked(True)))
+
+    def show_update(self):
+        busy = self.updater.running()
+        self.date.setText("stato: " + self.win.dic.date)
+        self.renew.setText("Nuligi la ĝisdatigon" if busy else "Ĝisdatigi la datumojn")
+        self.bar.setVisible(busy)
+        self.bar.setRange(0, self.updater.part[1])
+        self.bar.setValue(self.updater.part[0])
+        self.state.setVisible(bool(self.updater.text))
+        self.state.setText(self.updater.text)
+
+    def system_toggled(self, on):
+        self.family.setEnabled(not on)
+        if on:
+            self.family.setCurrentFont(QApplication.font())
+
+    def chosen_family(self):
+        return "" if self.system.isChecked() else self.family.currentFont().family()
 
 
 class LanguageDialog(QDialog):
@@ -263,19 +530,23 @@ class LanguageDialog(QDialog):
 
 
 class Window(QMainWindow):
-    SIZES = (8, 40)
+    SIZES, SIZE = (8, 40), 12
 
     def __init__(self, dic, settings, theme):
         super().__init__()
         self.theme = theme
         self.theme_name = settings.value("theme", "system")
         theme.apply(self.theme_name)
-        self.family = settings.value("family", "") or QApplication.font().family()
-        self.size = int(settings.value("font", 12))
+        self.family = settings.value("family", "")  # empty: follow the system font
+        self.size = int(settings.value("font", self.SIZE))
         self.lists = {}
         self.dic, self.set = dic, settings
+        self.updater = Updater(self)
+        self.updater.updated.connect(self.reload)
         self.langs = json.loads(settings.value("langs", '["th","en"]'))
+        self.all = settings.value("all", "0") == "1"
         self.history, self.pos = [], -1
+        self.places = {}  # how far each article of the history was scrolled
         self.setWindowTitle("Vortujo")
         self.resize(1000, 680)
 
@@ -302,7 +573,7 @@ class Window(QMainWindow):
         for w in (self.edit, self.combo, self.letters, self.results, self.count):
             lay.addWidget(w)
 
-        self.view = QTextBrowser()
+        self.view = ArticleView()
         self.view.setOpenLinks(False)
         self.view.document().setDocumentMargin(16)
         split = QSplitter()
@@ -320,19 +591,7 @@ class Window(QMainWindow):
         bar.addSeparator()
         self.action(bar, "▲ Antaŭa", "Ctrl+Up", lambda: self.neighbour(-1))
         self.action(bar, "▼ Sekva", "Ctrl+Down", lambda: self.neighbour(1))
-        for keys, d in ((("Ctrl+-",), -1), (("Ctrl+=", "Ctrl++"), 1)):
-            a = QAction(self)
-            a.setShortcuts([QKeySequence(k) for k in keys])
-            a.triggered.connect(lambda _=False, d=d: self.set_font(self.family, self.size + d))
-            self.addAction(a)
-        bar.addSeparator()
-        self.action(bar, "Lingvoj…", None, self.pick_languages)
-        self.all = QCheckBox("Ĉiuj tradukoj")
-        self.all.setChecked(settings.value("all", "0") == "1")
-        bar.addWidget(self.all)
-        bar.addSeparator()
-        self.action(bar, "Agordoj…", "Ctrl+,", lambda: SettingsDialog(self).exec_())
-        self.action(bar, "Pri", None, self.about)
+        self.make_menus()
         find = QAction(self)
         find.setShortcuts([QKeySequence("Ctrl+F"), QKeySequence("Ctrl+L")])
         find.triggered.connect(lambda: (self.edit.setFocus(), self.edit.selectAll()))
@@ -349,8 +608,9 @@ class Window(QMainWindow):
         self.combo.currentIndexChanged.connect(lambda: self.search())
         self.results.selectionModel().currentChanged.connect(self.pick)
         self.results.clicked.connect(self.pick)
-        self.all.toggled.connect(self.all_toggled)
         self.view.anchorClicked.connect(self.follow)
+        self.view.known = dic.explain
+        self.view.wordClicked.connect(self.look_up)
         self.color_letters()
         self.apply_font()
         self.welcome()
@@ -366,6 +626,18 @@ class Window(QMainWindow):
         bar.addAction(a)
         return a
 
+    def make_menus(self):
+        bar = self.menuBar()
+        self.action(bar, "&Agordoj", "Ctrl+,", lambda: SettingsDialog(self).exec_())
+        self.action(bar, "&Pri", None, self.about)
+        for keys, size in ((("Ctrl++", "Ctrl+="), lambda: self.size + 1),
+                           (("Ctrl+-",), lambda: self.size - 1),
+                           (("Ctrl+0",), lambda: self.SIZE)):
+            a = QAction(self)
+            a.setShortcuts([QKeySequence(k) for k in keys])
+            a.triggered.connect(lambda _=False, size=size: self.set_font(self.family, size()))
+            self.addAction(a)
+
     def welcome(self):
         n = sum(k for _, k in self.dic.langs.values())
         self.view.setHtml(
@@ -375,6 +647,7 @@ class Window(QMainWindow):
             "dua x malfaras tion (<b>sxx</b> = sx)</li>"
             "<li>Serĉu en Esperanto aŭ en iu ajn alia lingvo en la sama kampo</li>"
             "<li>Alklaku ligilon en artikolo por iri al rilata vorto</li>"
+            "<li>Alklaku vorton en klarigo aŭ ekzemplo por vidi ĝian signifon</li>"
             "<li>Lasu la serĉkampon malplena por foliumi ĉiujn vortojn de A ĝis Z</li>"
             "<li>Elektu etoson kaj tiparon en <b>Agordoj</b></li></ul>" % (
                 self.dic.date, thousands(n), len(self.dic.langs)))
@@ -469,14 +742,28 @@ class Window(QMainWindow):
         elif s.startswith("http"):
             QDesktopServices.openUrl(url)
 
+    def look_up(self, word):
+        """Open the article of a word clicked in the text; offer the parts of a compound."""
+        found = self.dic.explain(word)
+        if not found:
+            self.statusBar().showMessage("Vorto ne trovita: " + word, 4000)
+        elif len(found) == 1:
+            self.open(*self.dic.headword(found[0]))
+        else:
+            menu = QMenu(self)
+            for w in found:
+                menu.addAction(w, lambda _=False, w=w: self.open(*self.dic.headword(w)))
+            menu.exec_(QCursor.pos())
+
     def open(self, file, anchor, record=True):
         art = self.dic.article(file)
         if not art:
             return False
         if record and (self.pos < 0 or self.history[self.pos] != (file, anchor)):
+            self.places[self.pos] = self.view.verticalScrollBar().value()
             self.history = self.history[:self.pos + 1] + [(file, anchor)]
             self.pos = len(self.history) - 1
-        self.view.setHtml(render(self.dic, art[1], art[2], self.langs, self.all.isChecked(),
+        self.view.setHtml(render(self.dic, art[1], art[2], self.langs, self.all,
                                  self.is_dark()))
         if anchor == file:
             self.view.verticalScrollBar().setValue(0)
@@ -488,8 +775,10 @@ class Window(QMainWindow):
 
     def step(self, d):
         if 0 <= self.pos + d < len(self.history):
+            self.places[self.pos] = self.view.verticalScrollBar().value()
             self.pos += d
             self.open(*self.history[self.pos], record=False)
+            self.view.verticalScrollBar().setValue(self.places[self.pos])
 
     def update_nav(self):
         self.back.setEnabled(self.pos > 0)
@@ -499,7 +788,8 @@ class Window(QMainWindow):
         if self.pos >= 0:
             self.open(*self.history[self.pos], record=False)
 
-    def all_toggled(self, on):
+    def set_all(self, on):
+        self.all = on
         self.set.setValue("all", "1" if on else "0")
         self.refresh()
 
@@ -520,12 +810,31 @@ class Window(QMainWindow):
             '<a href="%s" style="color:%s;text-decoration:none">%s</a>' % (c, link, c.upper())
             for c in ALPHABET if c not in "qwxy"))
 
+    def reload(self):
+        """Show the updated data at once."""
+        self.dic = open_dictionary()
+        self.view.known = self.dic.explain
+        self.lists = {}
+        self.redraw()
+        if self.pos < 0:
+            self.welcome()
+        self.search()
+        self.updater.changed.emit()
+
+    def closeEvent(self, e):
+        self.updater.stop()
+        super().closeEvent(e)
+
     def set_theme(self, name):
         self.theme_name = name
         self.set.setValue("theme", name)
         self.theme.apply(name)
         self.color_letters()
         self.apply_font()
+        self.redraw()
+
+    def redraw(self):
+        """Render again at the same place; colours and images depend on theme and font."""
         at = self.view.verticalScrollBar().value()
         self.refresh()
         self.view.verticalScrollBar().setValue(at)
@@ -536,10 +845,12 @@ class Window(QMainWindow):
         self.set.setValue("family", self.family)
         self.set.setValue("font", self.size)
         self.apply_font()
+        self.redraw()
 
     def apply_font(self):
         """Use the chosen font for the article, the search field and the results."""
-        f = QFont(self.family, self.size)
+        f = QFont(self.family) if self.family else QApplication.font()
+        f.setPointSize(self.size)
         for w in (self.view, self.edit, self.results):
             w.setFont(f)
         self.view.document().setDefaultFont(f)
@@ -551,16 +862,56 @@ class Window(QMainWindow):
             "<p>Ĉi tiu programo ne estas oficiala programo de Reta Vortaro.<br>Ĝi uzas PyQt5 (GPL-3.0).</p>") % self.dic.date)
 
 
+# Prints the font of the desktop, e.g. "Noto Sans 10".
+GTK_FONT = """
+from ctypes import CDLL, byref, c_char_p, c_void_p
+gtk, obj = CDLL("libgtk-3.so.0"), CDLL("libgobject-2.0.so.0")
+gtk.gtk_settings_get_default.restype = c_void_p
+if gtk.gtk_init_check(None, None):
+    name = c_char_p()
+    obj.g_object_get(c_void_p(gtk.gtk_settings_get_default()), b"gtk-font-name", byref(name), None)
+    print((name.value or b"").decode())
+"""
+
+
+def use_gtk_font(app):
+    """The bundled Qt has no GTK plugin and knows only KDE's font; ask GTK for the others.
+
+    GTK runs in a process of its own, because it does not mix well with Qt in one program."""
+    if app.font().family() != "Sans Serif":  # Qt's fallback when it found no system font
+        return
+    try:
+        out = subprocess.run([sys.executable, "-I", "-c", GTK_FONT], stdout=subprocess.PIPE,
+                             stderr=subprocess.DEVNULL, timeout=3).stdout.decode()
+    except (OSError, subprocess.SubprocessError):
+        return
+    m = re.match(r"(.+?)[ ,]+(\d+(?:\.\d+)?)$", out.strip())
+    if not m:
+        return
+    # the name may end in a style: "Noto Sans Bold"
+    words, known = m.group(1).split(), set(QFontDatabase().families())
+    for i in range(len(words), 0, -1):
+        family = " ".join(words[:i]).rstrip(",")
+        if family in known:
+            f = QFont(family)
+            f.setPointSizeF(float(m.group(2)))
+            if words[i:]:
+                f.setStyleName(" ".join(words[i:]))
+            app.setFont(f)
+            return
+
+
 def main():
     # set by AppRun for the bundled libraries; must not reach the web browser we may start
     os.environ.pop("LD_LIBRARY_PATH", None)
     app = QApplication(sys.argv)
+    use_gtk_font(app)
     eo = Esperanto()
     app.installTranslator(eo)
     app.setApplicationName("vortujo")
     app.setDesktopFileName("vortujo")
     app.setWindowIcon(QIcon(os.path.join(HERE, "vortaro.png")))
-    dic = Dictionary(os.environ.get("VORTARO_DB") or os.path.join(HERE, "revo.db"))
+    dic = open_dictionary()
     # settings keep the first name of the program, so that nobody loses them
     win = Window(dic, QSettings("vortaro", "vortaro"), Theme(app))
     win.show()

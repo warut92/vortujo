@@ -17,8 +17,9 @@ from multiprocessing import Pool
 
 from lxml import etree
 
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "app"))
-from textkey import fold
+APP = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, APP)
+from textkey import FORMAT, fold
 
 REF_LABEL = {"vid": "vidu", "hom": "homonimo", "dif": "difino", "sin": "sinonimo",
              "ant": "antonimo", "super": "speco de", "sub": "subspeco", "prt": "parto",
@@ -27,6 +28,8 @@ REF_SIGN = {"sin": "= ", "ant": "≠ ", "super": "↗ ", "sub": "↘ ", "dif": "
 # elements that carry nothing readable here (images, bookkeeping)
 SKIP = {"adm", "bld", "tezrad", "tez", "mrk"}
 ITALIC = {"nom", "nac", "em"}
+# subjects shown by their vignette, app/smb/CODE.png
+ICONS = {f[:-4] for f in os.listdir(os.path.join(APP, "smb")) if f.endswith(".png")}
 SENSES = {}
 NAMES = {}
 
@@ -43,6 +46,14 @@ def norm(s):
 
 def codes(path, tag):
     return {e.get("kodo"): norm(e.text or "") for e in parse(path).iter(tag)}
+
+
+def icon(name, tip):
+    """An image of app/smb/ with a text that appears under the mouse.
+
+    Qt starts a new line after a block only for text, hence the zero-width space.
+    """
+    return '&#8203;<img src="smb:%s" title="%s" style="vertical-align:middle">' % (name, escape(tip))
 
 
 def roman(n):
@@ -246,6 +257,8 @@ class Article:
         if t == "uzo":
             code = norm(self.text(e))
             name = NAMES.get(e.get("tip"), {}).get(code, code)
+            if e.get("tip") == "fak" and code in ICONS:
+                return icon(code, name) + " "
             return '<span class="uzo">[%s]</span> ' % escape(name, False)
         if t == "gra":
             return '<span class="uzo">(%s)</span> ' % self.inner(e, ctx)
@@ -256,9 +269,15 @@ class Article:
                 if c.tag == "bib":
                     s = NAMES["bib"].get(s, s)
                 if s:
-                    parts.append(escape(s, False))
-            s = ", ".join(parts) or escape(norm(self.text(e)), False)
-            return ' <span class="fnt">[%s]</span>' % s if s else ""
+                    parts.append(s)
+            s = ", ".join(parts) or norm(self.text(e))
+            if not s:
+                return ""
+            # a book for the sources of examples; those of words, senses and remarks (mostly
+            # dictionaries) and La Bona Lingvo stay readable
+            if next(e.iterancestors("ekz"), None) is not None and "la bona lingvo" not in s.lower():
+                return " " + icon("fnt", s)
+            return ' <span class="fnt">[%s]</span>' % escape(s, False)
         if t == "ofc":
             return "<sup>%s</sup>" % self.inner(e, ctx)
         if t == "klr":
@@ -324,7 +343,8 @@ def init(senses, names):
     NAMES.update(names)
 
 
-def main(src, grundo, out):
+def main(src, grundo, out, date=None, commit=None, progress=None):
+    """date and commit of the sources are asked from git if not given."""
     files = sorted(glob.glob(os.path.join(src, "revo", "*.xml")))
     cfg = os.path.join(grundo, "cfg")
     names = {"fak": codes(cfg + "/fakoj.xml", "fako"), "stl": codes(cfg + "/stiloj.xml", "stilo"),
@@ -349,7 +369,9 @@ def main(src, grundo, out):
         CREATE TABLE word(lng TEXT, key TEXT, word TEXT, entry INTEGER);""")
     entries, seen, bad = {}, set(), []
     with Pool(initializer=init, initargs=(senses, names)) as pool:
-        for r in pool.imap(convert, files, 50):
+        for i, r in enumerate(pool.imap(convert, files, 50), 1):
+            if progress and (i % 200 == 0 or i == len(files)):
+                progress(i, len(files))
             if len(r) == 2:
                 bad.append(r)
                 continue
@@ -367,15 +389,18 @@ def main(src, grundo, out):
     langs = codes(cfg + "/lingvoj.xml", "lingvo")
     for code, n in db.execute("SELECT lng, count(*) FROM word GROUP BY lng").fetchall():
         db.execute("INSERT INTO lang VALUES(?,?,?)", (code, langs.get(code, code), n))
-    git = subprocess.run(["git", "-C", src, "log", "-1", "--format=%cs"],
-                         capture_output=True, text=True).stdout.strip()
-    db.execute("INSERT INTO meta VALUES('date',?)", (git,))
+    if not date:
+        date, commit = subprocess.run(["git", "-C", src, "log", "-1", "--format=%cs %H"],
+                                      capture_output=True, text=True).stdout.split()
+    db.executemany("INSERT INTO meta VALUES(?,?)",
+                   [("date", date), ("commit", commit), ("format", FORMAT)])
     db.executescript("CREATE INDEX word_key ON word(key); CREATE INDEX word_lng ON word(lng,key);"
                      "CREATE INDEX entry_anchor ON entry(anchor); ANALYZE;")
     db.commit()
     db.execute("VACUUM")
+    db.close()
     print("articles", len(files) - len(bad), "of", len(files), "| words", len(seen),
-          "| entries", len(entries), "| data", git)
+          "| entries", len(entries), "| data", date)
     for b in bad[:20]:
         print("FAILED", *b)
     return 1 if len(bad) > len(files) // 100 else 0

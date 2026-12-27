@@ -2,6 +2,9 @@
 import re
 import unicodedata
 
+# Of the database; to be raised whenever build_db.py changes what the app must understand.
+FORMAT = "1"
+
 _X = {"cx": "ĉ", "gx": "ĝ", "hx": "ĥ", "jx": "ĵ", "sx": "ŝ", "ux": "ŭ"}
 
 
